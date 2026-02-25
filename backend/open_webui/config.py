@@ -3110,11 +3110,19 @@ ENABLE_RAG_LOCAL_WEB_FETCH = (
 
 
 DEFAULT_WEB_FETCH_FILTER_LIST = [
+    # AWS
     "!169.254.169.254",
     "!fd00:ec2::254",
+    # GCP
     "!metadata.google.internal",
+    # Azure
     "!metadata.azure.com",
+    # Alibaba Cloud
     "!100.100.100.200",
+    # Oracle Cloud
+    "!192.0.0.192",
+    # Link-local catch-all (cloud metadata services)
+    "!169.254.",
 ]
 
 web_fetch_filter_list = os.getenv("WEB_FETCH_FILTER_LIST", "")

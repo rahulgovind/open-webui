@@ -20,7 +20,7 @@ from open_webui.config import (
     IMAGE_URL_RESPONSE_MODELS_REGEX_PATTERN,
 )
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.retrieval.web.utils import validate_url
+from open_webui.retrieval.web.utils import safe_fetch
 from open_webui.env import ENABLE_FORWARD_USER_INFO_HEADERS
 
 from open_webui.models.chats import Chats
@@ -890,10 +890,7 @@ async def image_edits(
                 return data
 
             if data.startswith("http://") or data.startswith("https://"):
-                # Validate URL to prevent SSRF attacks against local/private networks
-                validate_url(data)
-                r = await asyncio.to_thread(requests.get, data)
-                r.raise_for_status()
+                r = await asyncio.to_thread(safe_fetch, data)
 
                 image_data = base64.b64encode(r.content).decode("utf-8")
                 return f"data:{r.headers['content-type']};base64,{image_data}"

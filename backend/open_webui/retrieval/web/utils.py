@@ -1,10 +1,12 @@
 import asyncio
+import ipaddress
 import logging
 import socket
 import ssl
 import urllib.parse
 import urllib.request
 from datetime import datetime, time, timedelta
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import (
     Any,
     AsyncIterator,
@@ -20,10 +22,12 @@ from typing import (
 from fastapi.concurrency import run_in_threadpool
 import aiohttp
 import certifi
+import requests
 import validators
 from langchain_community.document_loaders import PlaywrightURLLoader, WebBaseLoader
 from langchain_community.document_loaders.base import BaseLoader
 from langchain_core.documents import Document
+from requests.adapters import HTTPAdapter
 
 from open_webui.retrieval.loaders.tavily import TavilyLoader
 from open_webui.retrieval.loaders.external_web import ExternalWebLoader
@@ -47,6 +51,155 @@ from open_webui.utils.misc import is_string_allowed
 
 log = logging.getLogger(__name__)
 
+# Explicit RFC 1918 / RFC 6598 ranges — not affected by CVE-2024-4032 on Python < 3.12.4
+_PRIVATE_IPV4_RANGES = [
+    IPv4Network("10.0.0.0/8"),
+    IPv4Network("172.16.0.0/12"),
+    IPv4Network("192.168.0.0/16"),
+    IPv4Network("100.64.0.0/10"),  # RFC 6598 (CGNAT / shared address space)
+]
+
+_MAX_REDIRECTS = 5
+
+
+def is_nonpublic_ip(ip_str: str) -> bool:
+    """Check if IP is non-public (private, loopback, link-local, reserved, etc.).
+
+    Uses explicit checks instead of ipaddress.is_private to avoid CVE-2024-4032
+    on Python < 3.12.4 (OpenWebUI supports Python 3.11).
+    """
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True  # Unparseable → block
+
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return True
+
+    if isinstance(ip, IPv4Address):
+        return any(ip in net for net in _PRIVATE_IPV4_RANGES)
+
+    if isinstance(ip, IPv6Address):
+        # Unique local addresses (fc00::/7)
+        if ip in IPv6Network("fc00::/7"):
+            return True
+        # IPv4-mapped IPv6 — extract the embedded IPv4 and recurse
+        if ip.ipv4_mapped:
+            return is_nonpublic_ip(str(ip.ipv4_mapped))
+        # 6to4 addresses — extract embedded IPv4 from bits 16-48
+        if ip in IPv6Network("2002::/16"):
+            embedded = IPv4Address(int(ip) >> 80 & 0xFFFFFFFF)
+            return is_nonpublic_ip(str(embedded))
+
+    return False
+
+
+class PinnedIPAdapter(HTTPAdapter):
+    """Transport adapter that connects to a pre-resolved IP.
+
+    Ensures TLS validates certificates against the original hostname (via SNI),
+    while the TCP connection goes to the pinned IP. Eliminates DNS rebinding
+    by preventing the HTTP library from re-resolving DNS.
+    """
+
+    def __init__(self, pinned_ip: str, original_hostname: str, **kwargs):
+        self._pinned_ip = pinned_ip
+        self._original_hostname = original_hostname
+        super().__init__(**kwargs)
+
+    def send(self, request, **kwargs):
+        parsed = urllib.parse.urlparse(request.url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+        # IPv6 IPs need bracket notation in URLs
+        host_for_url = f"[{self._pinned_ip}]" if ":" in self._pinned_ip else self._pinned_ip
+
+        pinned_url = parsed._replace(netloc=f"{host_for_url}:{port}").geturl()
+        request.url = pinned_url
+        request.headers["Host"] = self._original_hostname
+
+        return super().send(request, **kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        # Tell urllib3 to use the original hostname for TLS SNI and cert validation
+        kwargs["server_hostname"] = self._original_hostname
+        kwargs["assert_hostname"] = self._original_hostname
+        super().init_poolmanager(*args, **kwargs)
+
+
+def _resolve_and_validate(hostname: str, allow_private: bool = False) -> str:
+    """Resolve hostname to IP, validate it's safe, return the first validated IP.
+
+    Raises ValueError if the hostname resolves to a blocked IP.
+    When allow_private=True, only link-local/loopback/unspecified are blocked.
+    When allow_private=False, all non-public IPs are blocked.
+    """
+    try:
+        addr_info = socket.getaddrinfo(hostname, None)
+    except socket.gaierror:
+        raise ValueError(ERROR_MESSAGES.INVALID_URL)
+
+    if not addr_info:
+        raise ValueError(ERROR_MESSAGES.INVALID_URL)
+
+    # Deduplicate IPs (getaddrinfo returns duplicates for different socket types)
+    ips = list(dict.fromkeys(info[4][0] for info in addr_info))
+
+    for ip_str in ips:
+        ip = ipaddress.ip_address(ip_str)
+
+        # ALWAYS block link-local and loopback, regardless of config.
+        # No legitimate user-supplied URL should point at 169.254.x.x or 127.0.0.1.
+        if ip.is_link_local or ip.is_loopback or ip.is_unspecified:
+            raise ValueError(ERROR_MESSAGES.INVALID_URL)
+
+        if not allow_private and is_nonpublic_ip(ip_str):
+            raise ValueError(ERROR_MESSAGES.INVALID_URL)
+
+    return ips[0]
+
+
+def safe_fetch(url: str, **kwargs) -> requests.Response:
+    """Fetch URL with full SSRF protection: IP pinning, redirect validation, denylist.
+
+    Resolves DNS once, validates the IP, connects directly to the validated IP
+    (preventing DNS rebinding), and re-validates every redirect hop.
+    """
+    allow_private = ENABLE_RAG_LOCAL_WEB_FETCH
+
+    for hop in range(_MAX_REDIRECTS + 1):
+        if isinstance(validators.url(url), validators.ValidationError):
+            raise ValueError(ERROR_MESSAGES.INVALID_URL)
+
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(ERROR_MESSAGES.INVALID_URL)
+
+        if WEB_FETCH_FILTER_LIST and not is_string_allowed(url, WEB_FETCH_FILTER_LIST):
+            raise ValueError(ERROR_MESSAGES.INVALID_URL)
+
+        # Resolve DNS once and validate
+        pinned_ip = _resolve_and_validate(parsed.hostname, allow_private=allow_private)
+
+        # Build a session that connects to the pinned IP
+        session = requests.Session()
+        prefix = f"{parsed.scheme}://"
+        session.mount(prefix, PinnedIPAdapter(pinned_ip, parsed.hostname))
+
+        resp = session.get(url, allow_redirects=False, **kwargs)
+
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return resp
+
+        location = resp.headers.get("Location")
+        if not location:
+            return resp
+
+        url = urllib.parse.urljoin(url, location)
+        # Next iteration validates the redirect target
+
+    raise ValueError("Too many redirects")
+
 
 def resolve_hostname(hostname):
     # Get address information
@@ -60,38 +213,35 @@ def resolve_hostname(hostname):
 
 
 def validate_url(url: Union[str, Sequence[str]]):
+    """Validate URL is safe to fetch. Does NOT protect against DNS rebinding.
+
+    For user-controlled URLs, use safe_fetch() instead — it pins the resolved
+    IP and handles redirects safely. This function is for pre-validation only
+    (e.g., RAG web loader which already sets allow_redirects=False).
+    """
     if isinstance(url, str):
         if isinstance(validators.url(url), validators.ValidationError):
             raise ValueError(ERROR_MESSAGES.INVALID_URL)
 
         parsed_url = urllib.parse.urlparse(url)
 
-        # Protocol validation - only allow http/https
-        if parsed_url.scheme not in ["http", "https"]:
+        if parsed_url.scheme not in ("http", "https"):
             log.warning(
                 f"Blocked non-HTTP(S) protocol: {parsed_url.scheme} in URL: {url}"
             )
             raise ValueError(ERROR_MESSAGES.INVALID_URL)
 
-        # Blocklist check using unified filtering logic
         if WEB_FETCH_FILTER_LIST:
             if not is_string_allowed(url, WEB_FETCH_FILTER_LIST):
                 log.warning(f"URL blocked by filter list: {url}")
                 raise ValueError(ERROR_MESSAGES.INVALID_URL)
 
-        if not ENABLE_RAG_LOCAL_WEB_FETCH:
-            # Local web fetch is disabled, filter out any URLs that resolve to private IP addresses
-            parsed_url = urllib.parse.urlparse(url)
-            # Get IPv4 and IPv6 addresses
-            ipv4_addresses, ipv6_addresses = resolve_hostname(parsed_url.hostname)
-            # Check if any of the resolved addresses are private
-            # This is technically still vulnerable to DNS rebinding attacks, as we don't control WebBaseLoader
-            for ip in ipv4_addresses:
-                if validators.ipv4(ip, private=True):
-                    raise ValueError(ERROR_MESSAGES.INVALID_URL)
-            for ip in ipv6_addresses:
-                if validators.ipv6(ip, private=True):
-                    raise ValueError(ERROR_MESSAGES.INVALID_URL)
+        # Always validate resolved IPs. When ENABLE_RAG_LOCAL_WEB_FETCH is True,
+        # private IPs are allowed but link-local/loopback are still blocked.
+        _resolve_and_validate(
+            parsed_url.hostname,
+            allow_private=ENABLE_RAG_LOCAL_WEB_FETCH,
+        )
         return True
     elif isinstance(url, Sequence):
         return all(validate_url(u) for u in url)

@@ -18,14 +18,12 @@ from open_webui.storage.provider import Storage
 from open_webui.models.chats import Chats
 from open_webui.models.files import Files
 from open_webui.routers.files import upload_file_handler
-from open_webui.retrieval.web.utils import validate_url
+from open_webui.retrieval.web.utils import safe_fetch
 
 import mimetypes
 import base64
 import io
 import re
-
-import requests
 
 BASE64_IMAGE_URL_PREFIX = re.compile(r"data:image/\w+;base64,", re.IGNORECASE)
 MARKDOWN_IMAGE_URL_PATTERN = re.compile(r"!\[(.*?)\]\((.+?)\)", re.IGNORECASE)
@@ -34,11 +32,7 @@ MARKDOWN_IMAGE_URL_PATTERN = re.compile(r"!\[(.*?)\]\((.+?)\)", re.IGNORECASE)
 def get_image_base64_from_url(url: str) -> Optional[str]:
     try:
         if url.startswith("http"):
-            # Validate URL to prevent SSRF attacks against local/private networks
-            validate_url(url)
-            # Download the image from the URL
-            response = requests.get(url)
-            response.raise_for_status()
+            response = safe_fetch(url)
             image_data = response.content
             encoded_string = base64.b64encode(image_data).decode("utf-8")
             content_type = response.headers.get("Content-Type", "image/png")
